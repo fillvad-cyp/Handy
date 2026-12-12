@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -524,9 +524,13 @@ impl ShortcutAction for TranscribeAction {
 
         // Load ASR model and VAD model in parallel
         let kickoff_started = Instant::now();
-        // An empty selection has nothing to load; the check below says so.
-        let selected_model = get_settings(app).selected_model;
-        let load_started = !selected_model.is_empty() && tm.initiate_model_load(true);
+        let start_settings = get_settings(app);
+        let remote_active =
+            crate::lan_transcription::is_remote_transcription_active(&start_settings);
+        let selected_model = start_settings.selected_model.clone();
+        // When remote transcription is enabled, skip local model loading and local-model checks.
+        let load_started =
+            !remote_active && !selected_model.is_empty() && tm.initiate_model_load(true);
         let rm_clone = Arc::clone(&rm);
         std::thread::spawn(move || {
             if let Err(e) = rm_clone.preload_vad() {
@@ -537,7 +541,7 @@ impl ShortcutAction for TranscribeAction {
 
         // Don't open the mic if nothing can transcribe the recording. A load
         // started above reports its own failure; one already running doesn't.
-        if !tm.is_model_loaded() {
+        if !remote_active && !tm.is_model_loaded() {
             if selected_model.is_empty() {
                 warn!("Not starting recording: no model is selected");
                 tm.raise_no_model_selected();
@@ -563,7 +567,7 @@ impl ShortcutAction for TranscribeAction {
 
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
-        let settings = get_settings(app);
+        let settings = start_settings;
         let is_always_on = settings.always_on_microphone;
 
         let selected_model_info = app
@@ -571,12 +575,13 @@ impl ShortcutAction for TranscribeAction {
             .get_model_info(&settings.selected_model);
 
         // Use the app-facing model capability as the single pre-recording source
-        // for live streaming decisions. Unknown support is represented as false
-        // until the model registry is updated by discovery or runtime load.
-        let model_supports_streaming = selected_model_info
-            .as_ref()
-            .map(|m| m.supports_streaming)
-            .unwrap_or(false);
+        // for live streaming decisions. Remote transcription always records offline
+        // and sends one clean WAV payload over the network.
+        let model_supports_streaming = !remote_active
+            && selected_model_info
+                .as_ref()
+                .map(|m| m.supports_streaming)
+                .unwrap_or(false);
         let vad_policy = if !settings.vad_enabled {
             VadPolicy::Disabled
         } else if model_supports_streaming {
@@ -782,12 +787,47 @@ impl ShortcutAction for TranscribeAction {
                         crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
                     });
 
-                    // Transcribe concurrently with WAV save: the live decode's
-                    // result when it has one (all audio was already fed to it),
-                    // otherwise a batch run of the samples. A cancel is surfaced
-                    // as an error, so it never starts a batch run.
+                    // Transcribe concurrently with WAV save: remote LAN server when enabled
+                    // (with optional fallback to local model), otherwise the live decode's
+                    // result or a local batch run.
                     let transcription_time = Instant::now();
-                    let transcription_result = tm.transcribe_recording(samples);
+                    let stop_settings = get_settings(&ah);
+                    let transcription_result = if crate::lan_transcription::is_remote_transcription_active(
+                        &stop_settings,
+                    ) {
+                        tm.cancel_stream();
+                        let Some(remote_res) = complete_unless_cancelled(
+                            crate::lan_transcription::transcribe_remote(&stop_settings, &samples),
+                            || rm.was_cancelled_since(cancel_generation),
+                        )
+                        .await
+                        else {
+                            debug!("Remote transcription cancelled while in flight");
+                            utils::hide_recording_overlay(&ah);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                            return;
+                        };
+                        match remote_res {
+                            Ok(tx) => Ok(tx),
+                            Err(remote_err) => {
+                                if stop_settings.remote_transcription_fallback_local
+                                    && !stop_settings.selected_model.is_empty()
+                                {
+                                    warn!(
+                                        "Remote transcription failed ({remote_err}); falling back to local model"
+                                    );
+                                    if !tm.is_model_loaded() {
+                                        let _ = tm.initiate_model_load(false);
+                                    }
+                                    tm.transcribe_recording(samples)
+                                } else {
+                                    Err(remote_err)
+                                }
+                            }
+                        }
+                    } else {
+                        tm.transcribe_recording(samples)
+                    };
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -1086,6 +1126,151 @@ impl ShortcutAction for TestAction {
     }
 }
 
+// Post-Process Selection Action
+static POST_PROCESS_SELECTION_ARMED: AtomicBool = AtomicBool::new(false);
+static POST_PROCESS_SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct SelectionActiveGuard;
+impl Drop for SelectionActiveGuard {
+    fn drop(&mut self) {
+        POST_PROCESS_SELECTION_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PostProcessSelectionAction;
+
+impl ShortcutAction for PostProcessSelectionAction {
+    fn start(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        POST_PROCESS_SELECTION_ARMED.store(true, Ordering::SeqCst);
+    }
+
+    fn stop(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        if !POST_PROCESS_SELECTION_ARMED.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if POST_PROCESS_SELECTION_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            debug!("PostProcessSelectionAction already running; ignoring duplicate trigger");
+            return;
+        }
+
+        let ah = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _active_guard = SelectionActiveGuard;
+
+            // Give the user's fingers a brief moment to lift any modifier keys from
+            // the triggering shortcut before injecting Cmd+C / Ctrl+C.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let ah_for_copy = ah.clone();
+            let capture_result = tokio::task::spawn_blocking(move || {
+                crate::clipboard::capture_selected_text(&ah_for_copy)
+            })
+            .await;
+
+            let captured = match capture_result {
+                Ok(Ok(Some(captured))) => captured,
+                Ok(Ok(None)) => {
+                    debug!("PostProcessSelectionAction: no text selected");
+                    return;
+                }
+                Ok(Err(e)) => {
+                    error!("PostProcessSelectionAction: failed to copy selection: {e}");
+                    notices::raise(
+                        &ah,
+                        Notice::new(NoticeCode::PostProcessFailed, NoticeSource::Dictation)
+                            .with_detail(e),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    error!("PostProcessSelectionAction: copy task panicked: {e}");
+                    return;
+                }
+            };
+
+            let session = RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+            let owns_ui = || RECORDING_SESSION.load(Ordering::SeqCst) == session;
+
+            set_tray_state(&ah, TrayIconState::Transcribing);
+            show_processing_overlay(&ah);
+
+            let processed = process_transcription_output(&ah, &captured.text, true).await;
+
+            if let Some(result_text) = processed.post_processed_text {
+                let ah_for_paste = ah.clone();
+                let saved = captured.saved_clipboard;
+                let paste_res = tokio::task::spawn_blocking(move || {
+                    crate::clipboard::replace_selection_with_text(
+                        &result_text,
+                        saved,
+                        &ah_for_paste,
+                    )
+                })
+                .await;
+
+                match paste_res {
+                    Ok(Ok(utils::PasteOutcome::Pasted)) => {
+                        if owns_ui() {
+                            notices::clear(&ah, NoticeSource::Dictation);
+                            utils::hide_recording_overlay(&ah);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                        }
+                    }
+                    Ok(Ok(utils::PasteOutcome::Blocked)) => {
+                        let notice = Notice::new(
+                            NoticeCode::PasteBlockedElevated,
+                            NoticeSource::Dictation,
+                        );
+                        if owns_ui() {
+                            notices::raise(&ah, notice);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                        } else {
+                            notices::raise_without_overlay(&ah, notice);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!("PostProcessSelectionAction: paste failed: {e}");
+                        let notice = Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation)
+                            .with_detail(e);
+                        if owns_ui() {
+                            notices::raise(&ah, notice);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                        } else {
+                            notices::raise_without_overlay(&ah, notice);
+                        }
+                    }
+                    Err(e) => {
+                        error!("PostProcessSelectionAction: paste task panicked: {e}");
+                        if owns_ui() {
+                            utils::hide_recording_overlay(&ah);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                        }
+                    }
+                }
+            } else {
+                // Post-processing failed or skipped: restore original clipboard and leave selection untouched.
+                let ah_for_restore = ah.clone();
+                let saved = captured.saved_clipboard;
+                let _ = tokio::task::spawn_blocking(move || {
+                    saved.restore(&ah_for_restore);
+                })
+                .await;
+
+                let notice = Notice::new(NoticeCode::PostProcessFailed, NoticeSource::Dictation);
+                if owns_ui() {
+                    notices::raise(&ah, notice);
+                    set_tray_state(&ah, TrayIconState::Idle);
+                } else {
+                    notices::raise_without_overlay(&ah, notice);
+                }
+            }
+        });
+    }
+}
+
 // Static Action Map
 pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::new(|| {
     let mut map = HashMap::new();
@@ -1098,6 +1283,10 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "transcribe_with_post_process".to_string(),
         Arc::new(TranscribeAction { post_process: true }) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "post_process_selection".to_string(),
+        Arc::new(PostProcessSelectionAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "cancel".to_string(),

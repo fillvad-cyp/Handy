@@ -990,6 +990,58 @@ impl TranscriptionManager {
         self.complete(started, samples, live)
     }
 
+    /// Transcribe audio received over the LAN server, loading the selected
+    /// model on demand if it was unloaded while idle.
+    pub fn transcribe_for_lan(
+        &self,
+        audio: Vec<f32>,
+        language_override: Option<&str>,
+    ) -> Result<Transcription> {
+        let selected_model = get_settings(&self.app_handle).selected_model;
+        if selected_model.is_empty() {
+            return Err(anyhow::anyhow!(
+                "No model is selected on the LAN server Handy instance"
+            ));
+        }
+        if !self.is_model_loaded() {
+            let _ = self.initiate_model_load(false);
+        }
+        let started = Instant::now();
+        if audio.is_empty() {
+            return Ok(Transcription {
+                text: String::new(),
+                language: None,
+            });
+        }
+        let mark = self.engine.cancel_mark();
+        self.touch_activity();
+        let mut batch = self.batch_context(&audio)?;
+        if let Some(lang) = language_override
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "auto")
+        {
+            batch.settings.selected_language = lang.to_string();
+            let plan = self.language_plan(&batch.settings, &batch.active_model, &batch.info);
+            batch.setup = self.setup_for(&batch.info, &batch.settings, &plan, &audio);
+        }
+        let outcome = self.transcribe_cpp(mark, batch, audio)?;
+        let settings = get_settings(&self.app_handle);
+        let language = outcome
+            .setup
+            .spoken_language(outcome.model_detected_language.as_deref());
+        let final_result = finish_text(outcome, &settings);
+        info!(
+            "LAN transcription completed in {:.2}s (language: {})",
+            started.elapsed().as_secs_f64(),
+            language
+        );
+        self.maybe_unload_immediately("lan transcription");
+        Ok(Transcription {
+            text: final_result,
+            language: Some(language),
+        })
+    }
+
     /// The final text of one transcription, from its live result or else a
     /// batch run of `audio`. Every transcription finishes here.
     fn complete(

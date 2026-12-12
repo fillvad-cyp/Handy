@@ -12,9 +12,9 @@ mod macos {
     type CfDataRef = *const c_void;
     type CfStringRef = *const c_void;
 
-    // kVK_ANSI_V. This is the behavior Handy used before layout-aware
-    // resolution and remains the safest fallback if macOS cannot expose the
-    // active layout.
+    // kVK_ANSI_C / kVK_ANSI_V. These are the safest fallbacks if macOS cannot
+    // expose the active keyboard layout.
+    const ANSI_C_KEYCODE: u16 = 8;
     const ANSI_V_KEYCODE: u16 = 9;
     const KEYCODE_COUNT: u16 = 128;
     const UC_KEY_ACTION_DISPLAY: u16 = 3;
@@ -68,13 +68,14 @@ mod macos {
         (0..KEYCODE_COUNT).find(|&keycode| matches(keycode))
     }
 
-    /// Resolves the physical key that macOS interprets as `v` while Command is
-    /// held. Including Command is important: non-Latin layouts commonly map
-    /// Cmd shortcuts to their ANSI equivalents, while standard Dvorak does not.
+    /// Resolves the physical key that macOS interprets as `target_ascii` while
+    /// Command is held. Including Command is important: non-Latin layouts
+    /// commonly map Cmd shortcuts to their ANSI equivalents, while standard
+    /// Dvorak does not.
     ///
-    /// TIS APIs must run on the main thread; paste reaches this via
+    /// TIS APIs must run on the main thread; paste/copy reaches this via
     /// `clipboard::with_enigo`, which hops there.
-    fn resolve_command_v_keycode() -> Result<u16, String> {
+    fn resolve_command_keycode(target_ascii: u8) -> Result<u16, String> {
         // SAFETY: This function is called on the macOS main thread. The returned
         // source follows the Create Rule and is released by InputSource::drop.
         let source = InputSource(unsafe { TISCopyCurrentKeyboardLayoutInputSource() });
@@ -123,15 +124,20 @@ mod macos {
                 )
             };
 
-            status == 0 && length == 1 && chars[0] == u16::from(b'v')
+            status == 0 && length == 1 && chars[0] == u16::from(target_ascii)
         })
-        .ok_or_else(|| "could not map Cmd+V in the current macOS keyboard layout".to_string())?;
+        .ok_or_else(|| {
+            format!(
+                "could not map Cmd+{} in the current macOS keyboard layout",
+                (target_ascii as char).to_ascii_uppercase()
+            )
+        })?;
 
         Ok(keycode)
     }
 
     pub(super) fn command_v_key() -> Key {
-        match resolve_command_v_keycode() {
+        match resolve_command_keycode(b'v') {
             Ok(keycode) => {
                 debug!("Resolved Cmd+V for the active macOS layout to keycode {keycode}");
                 Key::Other(u32::from(keycode))
@@ -141,6 +147,21 @@ mod macos {
                     "Could not resolve Cmd+V for the active macOS layout ({error}); using ANSI V keycode {ANSI_V_KEYCODE}"
                 );
                 Key::Other(u32::from(ANSI_V_KEYCODE))
+            }
+        }
+    }
+
+    pub(super) fn command_c_key() -> Key {
+        match resolve_command_keycode(b'c') {
+            Ok(keycode) => {
+                debug!("Resolved Cmd+C for the active macOS layout to keycode {keycode}");
+                Key::Other(u32::from(keycode))
+            }
+            Err(error) => {
+                warn!(
+                    "Could not resolve Cmd+C for the active macOS layout ({error}); using ANSI C keycode {ANSI_C_KEYCODE}"
+                );
+                Key::Other(u32::from(ANSI_C_KEYCODE))
             }
         }
     }
@@ -192,6 +213,37 @@ pub fn send_paste_ctrl_v(enigo: &mut Enigo, hold_ms: u64) -> Result<(), String> 
     enigo
         .key(v_key_code, enigo::Direction::Click)
         .map_err(|e| format!("Failed to click V key: {}", e))?;
+
+    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+
+    enigo
+        .key(modifier_key, enigo::Direction::Release)
+        .map_err(|e| format!("Failed to release modifier key: {}", e))?;
+
+    Ok(())
+}
+
+/// Sends a Ctrl+C or Cmd+C copy command using platform-specific virtual key codes
+/// so copying selected text works regardless of keyboard layout (e.g., Russian).
+/// Releases any potentially held modifiers from the triggering hotkey first.
+pub fn send_copy_ctrl_c(enigo: &mut Enigo, hold_ms: u64) -> Result<(), String> {
+    for key in [Key::Shift, Key::Alt, Key::Control, Key::Meta] {
+        let _ = enigo.key(key, enigo::Direction::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    let (modifier_key, c_key_code) = (Key::Meta, macos::command_c_key());
+    #[cfg(target_os = "windows")]
+    let (modifier_key, c_key_code) = (Key::Control, Key::Other(0x43)); // VK_C
+    #[cfg(target_os = "linux")]
+    let (modifier_key, c_key_code) = (Key::Control, Key::Unicode('c'));
+
+    enigo
+        .key(modifier_key, enigo::Direction::Press)
+        .map_err(|e| format!("Failed to press modifier key: {}", e))?;
+    enigo
+        .key(c_key_code, enigo::Direction::Click)
+        .map_err(|e| format!("Failed to click C key: {}", e))?;
 
     std::thread::sleep(std::time::Duration::from_millis(hold_ms));
 

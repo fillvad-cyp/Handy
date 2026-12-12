@@ -572,6 +572,28 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// Send recorded audio to a remote OpenAI-compatible STT server (e.g. another
+    /// Handy instance running in LAN Server mode on a faster PC) instead of running
+    /// inference locally.
+    #[serde(default)]
+    pub remote_transcription_enabled: bool,
+    #[serde(default)]
+    pub remote_transcription_url: String,
+    #[serde(default)]
+    pub remote_transcription_api_key: String,
+    #[serde(default)]
+    pub remote_transcription_model: String,
+    /// When remote transcription fails or is unreachable, fall back to the local model.
+    #[serde(default)]
+    pub remote_transcription_fallback_local: bool,
+    /// Expose an OpenAI-compatible `/v1/audio/transcriptions` HTTP server on the LAN
+    /// backed by this machine's local transcription model.
+    #[serde(default)]
+    pub lan_server_enabled: bool,
+    #[serde(default = "default_lan_server_port")]
+    pub lan_server_port: u16,
+    #[serde(default)]
+    pub lan_server_api_key: String,
 }
 
 fn default_model() -> String {
@@ -645,6 +667,10 @@ fn default_long_form_chunking() -> bool {
 
 fn default_language_detection_window_secs() -> u32 {
     5
+}
+
+fn default_lan_server_port() -> u16 {
+    8787
 }
 
 fn default_filler_word_removal_enabled() -> bool {
@@ -997,6 +1023,27 @@ pub fn get_default_settings() -> AppSettings {
             current_binding: default_post_process_shortcut.to_string(),
         },
     );
+    #[cfg(target_os = "windows")]
+    let default_post_process_selection_shortcut = "ctrl+alt+p";
+    #[cfg(target_os = "macos")]
+    let default_post_process_selection_shortcut = "option+shift+p";
+    #[cfg(target_os = "linux")]
+    let default_post_process_selection_shortcut = "ctrl+alt+shift+p";
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let default_post_process_selection_shortcut = "alt+shift+p";
+
+    bindings.insert(
+        "post_process_selection".to_string(),
+        ShortcutBinding {
+            id: "post_process_selection".to_string(),
+            name: "Post-Process Selection".to_string(),
+            description:
+                "Applies AI post-processing to the currently selected text and replaces it."
+                    .to_string(),
+            default_binding: default_post_process_selection_shortcut.to_string(),
+            current_binding: default_post_process_selection_shortcut.to_string(),
+        },
+    );
     bindings.insert(
         "cancel".to_string(),
         ShortcutBinding {
@@ -1076,6 +1123,14 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        remote_transcription_enabled: false,
+        remote_transcription_url: String::new(),
+        remote_transcription_api_key: String::new(),
+        remote_transcription_model: String::new(),
+        remote_transcription_fallback_local: false,
+        lan_server_enabled: false,
+        lan_server_port: default_lan_server_port(),
+        lan_server_api_key: String::new(),
     }
 }
 

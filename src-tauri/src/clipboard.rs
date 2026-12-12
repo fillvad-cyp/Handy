@@ -1021,6 +1021,184 @@ fn paste_as_configured(
     Ok(())
 }
 
+/// Saved clipboard contents (text or image) so we can restore them after
+/// copying/replacing a text selection.
+pub struct SavedClipboard {
+    saved_text: Option<String>,
+    saved_image: Option<tauri::image::Image<'static>>,
+}
+
+impl SavedClipboard {
+    pub fn capture(app_handle: &AppHandle) -> Self {
+        let clipboard = app_handle.clipboard();
+        let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
+        let saved_image = if saved_text.is_none() {
+            clipboard.read_image().ok().map(|image| image.to_owned())
+        } else {
+            None
+        };
+        Self {
+            saved_text,
+            saved_image,
+        }
+    }
+
+    pub fn restore(self, app_handle: &AppHandle) {
+        let clipboard = app_handle.clipboard();
+        if let Some(clipboard_content) = self.saved_text {
+            let _ = write_text_to_clipboard(app_handle, &clipboard_content);
+        } else if let Some(image) = self.saved_image {
+            let _ = clipboard.write_image(&image);
+        } else {
+            let _ = clipboard.clear();
+        }
+    }
+}
+
+pub struct CapturedSelection {
+    pub text: String,
+    pub saved_clipboard: SavedClipboard,
+}
+
+/// Copies the currently selected text from the focused application by sending
+/// Cmd+C / Ctrl+C while preserving the user's previous clipboard contents.
+/// Must be called from a worker thread (never the main thread).
+pub fn capture_selected_text(app_handle: &AppHandle) -> Result<Option<CapturedSelection>, String> {
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let saved = SavedClipboard::capture(app_handle);
+
+    let sentinel = format!(
+        "__HANDY_SEL_{}__",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    write_text_to_clipboard(app_handle, &sentinel)?;
+    std::thread::sleep(Duration::from_millis(30));
+
+    let copy_result = with_enigo(app_handle, |enigo| input::send_copy_ctrl_c(enigo, 60));
+    if let Err(e) = copy_result {
+        saved.restore(app_handle);
+        return Err(e);
+    }
+
+    let clipboard = app_handle.clipboard();
+    let deadline = std::time::Instant::now() + Duration::from_millis(450);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        if let Ok(current) = clipboard.read_text() {
+            if current != sentinel {
+                if current.trim().is_empty() {
+                    saved.restore(app_handle);
+                    return Ok(None);
+                }
+                return Ok(Some(CapturedSelection {
+                    text: current,
+                    saved_clipboard: saved,
+                }));
+            }
+        }
+    }
+
+    saved.restore(app_handle);
+    Ok(None)
+}
+
+/// Replaces the currently selected text with `text` and restores `saved_clipboard`
+/// (unless the user's `ClipboardHandling` is `CopyToClipboard`).
+/// Does not append trailing space or trigger auto-submit.
+pub fn replace_selection_with_text(
+    text: &str,
+    saved_clipboard: SavedClipboard,
+    app_handle: &AppHandle,
+) -> Result<PasteOutcome, String> {
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let settings = get_settings(app_handle);
+    let paste_method = settings.paste_method;
+
+    let blocked = sends_keys(paste_method) && crate::utils::foreground_window_is_elevated();
+
+    let result = match paste_method {
+        PasteMethod::None => {
+            if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+                write_text_to_clipboard(app_handle, text)?;
+            } else {
+                saved_clipboard.restore(app_handle);
+            }
+            Ok(())
+        }
+        PasteMethod::Direct => {
+            let direct_res = paste_direct(
+                text,
+                app_handle,
+                #[cfg(target_os = "linux")]
+                settings.typing_tool,
+            );
+            if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+                let _ = write_text_to_clipboard(app_handle, text);
+            } else {
+                saved_clipboard.restore(app_handle);
+            }
+            direct_res
+        }
+        PasteMethod::ExternalScript => {
+            let script_res = settings
+                .external_script_path
+                .as_ref()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| "External script path is not configured".to_string())
+                .and_then(|script_path| paste_via_external_script(text, script_path));
+            if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+                let _ = write_text_to_clipboard(app_handle, text);
+            } else {
+                saved_clipboard.restore(app_handle);
+            }
+            script_res
+        }
+        PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
+            if let Err(e) = write_text_to_clipboard(app_handle, text) {
+                saved_clipboard.restore(app_handle);
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(settings.paste_delay_ms));
+
+            let paste_res = (|| -> Result<(), String> {
+                #[cfg(target_os = "linux")]
+                let key_combo_sent = try_send_key_combo_linux(&paste_method);
+                #[cfg(not(target_os = "linux"))]
+                let key_combo_sent = false;
+
+                if !key_combo_sent {
+                    with_enigo(app_handle, move |enigo| match paste_method {
+                        PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100),
+                        PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo, 100),
+                        PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo, 100),
+                        _ => Err("Invalid paste method for clipboard paste".into()),
+                    })?;
+                }
+                Ok(())
+            })();
+
+            finish_clipboard_paste(paste_res, settings.paste_delay_after_ms, || {
+                if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+                    let _ = write_text_to_clipboard(app_handle, text);
+                } else {
+                    saved_clipboard.restore(app_handle);
+                }
+            })
+        }
+    };
+
+    if !blocked {
+        return result.map(|()| PasteOutcome::Pasted);
+    }
+    if let Err(e) = result {
+        log::warn!("Selection paste into an elevated window failed: {e}");
+    }
+    Ok(PasteOutcome::Blocked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

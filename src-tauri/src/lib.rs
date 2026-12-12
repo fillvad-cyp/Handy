@@ -12,6 +12,7 @@ mod commands;
 pub mod engine_supervisor;
 mod helpers;
 mod input;
+mod lan_transcription;
 mod language_detection;
 mod languages;
 mod llm_client;
@@ -221,6 +222,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(history_manager.clone());
     app_handle.manage(tray::TrayState::new());
     app_handle.manage(TranscriptionJobManager::new(app_handle));
+
+    let lan_server = Arc::new(lan_transcription::LanServerManager::new());
+    app_handle.manage(lan_server.clone());
+    lan_server.reconcile(app_handle);
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -824,6 +829,16 @@ pub fn run(cli_args: CliArgs) {
             notices::get_active_notices,
             notices::dismiss_notice,
             notices::dismiss_overlay_notice,
+            lan_transcription::change_remote_transcription_enabled_setting,
+            lan_transcription::change_remote_transcription_url_setting,
+            lan_transcription::change_remote_transcription_api_key_setting,
+            lan_transcription::change_remote_transcription_model_setting,
+            lan_transcription::change_remote_transcription_fallback_local_setting,
+            lan_transcription::change_lan_server_enabled_setting,
+            lan_transcription::change_lan_server_port_setting,
+            lan_transcription::change_lan_server_api_key_setting,
+            lan_transcription::get_lan_server_status,
+            lan_transcription::test_remote_transcription_connection,
         ])
         .events(collect_events![
             managers::history::HistoryUpdatePayload,
@@ -1195,8 +1210,6 @@ pub fn run(cli_args: CliArgs) {
     #[cfg(target_os = "macos")]
     apply_startup_activation_policy(&mut app, headless_mode);
 
-    // `app` is only used by the macOS arm.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     app.run(|app, event| match &event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
@@ -1214,6 +1227,11 @@ pub fn run(cli_args: CliArgs) {
                 tray::recreate_tray_icon(app);
             }
             show_main_window(app);
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(lan_server) = app.try_state::<Arc<lan_transcription::LanServerManager>>() {
+                lan_server.stop();
+            }
         }
         // No transcription teardown on exit: transcribe.cpp runs only in the
         // worker process, which exits by itself as soon as this process's end

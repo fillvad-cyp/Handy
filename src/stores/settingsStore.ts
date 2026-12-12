@@ -187,6 +187,27 @@ const settingUpdaters: {
     }
   },
   overlay_style: (value) => commands.changeOverlayStyleSetting(value as string),
+  remote_transcription_enabled: (value) =>
+    commands.changeRemoteTranscriptionEnabledSetting(value as boolean),
+  remote_transcription_url: (value) =>
+    commands.changeRemoteTranscriptionUrlSetting(value as string),
+  remote_transcription_api_key: (value) =>
+    commands.changeRemoteTranscriptionApiKeySetting(value as string),
+  remote_transcription_model: (value) =>
+    commands.changeRemoteTranscriptionModelSetting(value as string),
+  remote_transcription_fallback_local: (value) =>
+    commands.changeRemoteTranscriptionFallbackLocalSetting(value as boolean),
+  lan_server_enabled: (value) =>
+    commands.changeLanServerEnabledSetting(value as boolean),
+  lan_server_port: async (value) => {
+    const result = await commands.changeLanServerPortSetting(value as number);
+    if (result.status === "error") {
+      notify({ title: result.error });
+      throw new Error(result.error);
+    }
+  },
+  lan_server_api_key: (value) =>
+    commands.changeLanServerApiKeySetting(value as string),
   vad_enabled: (value) => commands.changeVadEnabledSetting(value as boolean),
   long_form_chunking: (value) =>
     commands.changeLongFormChunkingSetting(value as boolean),
