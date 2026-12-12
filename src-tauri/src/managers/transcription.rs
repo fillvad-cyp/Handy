@@ -1033,7 +1033,7 @@ impl TranscriptionManager {
         info!(
             "LAN transcription completed in {:.2}s (language: {})",
             started.elapsed().as_secs_f64(),
-            language
+            language.intent()
         );
         self.maybe_unload_immediately("lan transcription");
         Ok(Transcription {

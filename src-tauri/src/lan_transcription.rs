@@ -413,7 +413,11 @@ pub async fn transcribe_remote(
         let language = json
             .get("language")
             .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| crate::language_detection::LanguageDecision {
+                language: Some(s.trim().to_string()),
+                source: crate::language_detection::LanguageSource::Model,
+            });
         return Ok(Transcription { text, language });
     }
 
@@ -701,7 +705,7 @@ async fn handle_connection(mut stream: TcpStream, app: &AppHandle) -> Result<()>
                         "OK",
                         &serde_json::json!({
                             "text": transcription.text,
-                            "language": transcription.language,
+                            "language": transcription.language.as_ref().and_then(|d| d.language.as_deref()),
                         }),
                     )
                     .await?;
