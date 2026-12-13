@@ -29,6 +29,7 @@ mod settings;
 mod shortcut;
 mod signal_handle;
 mod system_languages;
+mod touchbar;
 mod transcription_coordinator;
 mod transcription_hook;
 mod tray;
@@ -1229,6 +1230,7 @@ pub fn run(cli_args: CliArgs) {
             show_main_window(app);
         }
         tauri::RunEvent::Exit => {
+            touchbar::set_state(touchbar::TouchBarState::Hidden);
             if let Some(lan_server) = app.try_state::<Arc<lan_transcription::LanServerManager>>() {
                 lan_server.stop();
             }

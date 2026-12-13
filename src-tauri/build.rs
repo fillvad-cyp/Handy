@@ -25,6 +25,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
         link_clang_rt_osx();
+        build_touchbar_bridge();
     }
 
     // Stage transcribe-cpp's shared runtime libraries (and the dlopen'd ggml
@@ -65,6 +66,69 @@ fn link_clang_rt_osx() {
     );
     println!("cargo:rustc-link-search=native={}", darwin_dir.display());
     println!("cargo:rustc-link-lib=static=clang_rt.osx");
+}
+
+/// Compile the macOS Objective-C Touch Bar live visualizer bridge for the
+/// target architecture (works both natively and when cross-compiling x86_64 on
+/// an arm64 macOS runner).
+fn build_touchbar_bridge() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SOURCE_FILE: &str = "objc/touchbar.m";
+    println!("cargo:rerun-if-changed={SOURCE_FILE}");
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let object_path = out_dir.join("handy_touchbar.o");
+    let static_lib_path = out_dir.join("libhandy_touchbar.a");
+
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "x86_64",
+        Ok("aarch64") => "arm64",
+        other => panic!("Unsupported macOS target arch for Touch Bar bridge: {other:?}"),
+    };
+
+    let status = Command::new("clang")
+        .args([
+            "-fobjc-arc",
+            "-O2",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=10.15",
+            "-c",
+            SOURCE_FILE,
+            "-o",
+            object_path
+                .to_str()
+                .expect("Failed to convert Touch Bar object path"),
+        ])
+        .status()
+        .expect("Failed to invoke clang for Touch Bar bridge");
+    if !status.success() {
+        panic!("clang failed to compile {SOURCE_FILE}");
+    }
+
+    let status = Command::new("libtool")
+        .args([
+            "-static",
+            "-o",
+            static_lib_path
+                .to_str()
+                .expect("Failed to convert Touch Bar static lib path"),
+            object_path
+                .to_str()
+                .expect("Failed to convert Touch Bar object path"),
+        ])
+        .status()
+        .expect("Failed to invoke libtool for Touch Bar bridge");
+    if !status.success() {
+        panic!("libtool failed for Touch Bar bridge");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=handy_touchbar");
+    println!("cargo:rustc-link-lib=framework=Cocoa");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
 }
 
 /// Stage the MSVC runtime DLLs into `transcribe-libs/` for app-local deployment.

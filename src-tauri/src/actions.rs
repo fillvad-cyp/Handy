@@ -608,7 +608,9 @@ impl ShortcutAction for TranscribeAction {
         match settings.overlay_style {
             OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
-            OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
+            OverlayStyle::None => {
+                crate::touchbar::set_state(crate::touchbar::TouchBarState::Recording);
+            }
         }
         // Everything above runs before capture can begin, so each span here is
         // added keypress->capture latency.

@@ -652,21 +652,25 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
 
 /// Shows the recording overlay window with fade-in animation
 pub fn show_recording_overlay(app_handle: &AppHandle) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Recording);
     show_overlay_state(app_handle, "recording");
 }
 
 /// Shows the larger streaming overlay that displays live transcription text
 pub fn show_streaming_overlay(app_handle: &AppHandle) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Recording);
     show_overlay_state(app_handle, "streaming");
 }
 
 /// Shows the transcribing overlay window
 pub fn show_transcribing_overlay(app_handle: &AppHandle) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Transcribing);
     show_overlay_state(app_handle, "transcribing");
 }
 
 /// Shows the processing overlay window
 pub fn show_processing_overlay(app_handle: &AppHandle) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Processing);
     show_overlay_state(app_handle, "processing");
 }
 
@@ -674,6 +678,7 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
 /// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
 pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Hidden);
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         hide_recording_overlay(app_handle);
         return;
@@ -779,6 +784,7 @@ static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    crate::touchbar::set_state(crate::touchbar::TouchBarState::Hidden);
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
@@ -822,6 +828,10 @@ pub fn update_overlay_enabled_cache(enabled: bool) {
 }
 
 pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
+    // Always feed the macOS Touch Bar live visualizer, even if the on-screen
+    // overlay is hidden.
+    crate::touchbar::update_levels(levels);
+
     // Skip emission when the overlay is disabled. The recording_overlay
     // window is created at boot regardless of overlay_style, so without this
     // guard a hidden overlay's WebKit subprocess still
