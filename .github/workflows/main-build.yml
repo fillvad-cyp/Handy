@@ -8,34 +8,58 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      macos_only_arch:
+        description: "Optional single macOS arch (all, x86_64, aarch64)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x86_64
+          - aarch64
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-macos-x86_64:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.macos_only_arch == 'all' || inputs.macos_only_arch == 'x86_64' }}
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: "macos-latest"
-            args: "--target aarch64-apple-darwin"
-            target: "aarch64-apple-darwin"
-          - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin"
-            target: "x86_64-apple-darwin"
-          - platform: "windows-latest"
-            args: ""
-            target: "x86_64-pc-windows-msvc"
-
     uses: ./.github/workflows/build.yml
     with:
-      platform: ${{ matrix.platform }}
-      target: ${{ matrix.target }}
-      build-args: ${{ matrix.args }}
+      platform: "macos-15"
+      target: "x86_64-apple-darwin"
+      build-args: "--target x86_64-apple-darwin"
+      upload-artifacts: true
+      sign-binaries: false
+    secrets: inherit
+
+  build-macos-aarch64:
+    needs: [build-macos-x86_64]
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.macos_only_arch == 'all' || inputs.macos_only_arch == 'aarch64') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: "macos-15"
+      target: "aarch64-apple-darwin"
+      build-args: "--target aarch64-apple-darwin"
+      upload-artifacts: true
+      sign-binaries: false
+    secrets: inherit
+
+  build-windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.macos_only_arch == 'all' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: "windows-latest"
+      target: "x86_64-pc-windows-msvc"
+      build-args: ""
       upload-artifacts: true
       sign-binaries: false
     secrets: inherit
