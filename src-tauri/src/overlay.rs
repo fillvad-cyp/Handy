@@ -485,9 +485,42 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
+/// Combines streaming `committed` + `tentative` text into a single partial
+/// transcript string for live Touch Bar display.
+#[cfg(any(target_os = "macos", test))]
+fn format_stream_partial(committed: &str, tentative: &str) -> String {
+    let c = committed.trim();
+    let t = tentative.trim();
+    match (c.is_empty(), t.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => c.to_string(),
+        (true, false) => t.to_string(),
+        (false, false) => format!("{c} {t}"),
+    }
+}
+
+/// Forwards live streaming transcription updates (`stream-text-event`) to the
+/// macOS Touch Bar / BarOS bridge so partial dictation text renders in real time.
+#[cfg(target_os = "macos")]
+fn attach_touchbar_stream_listener(app_handle: &AppHandle) {
+    use tauri::Listener;
+
+    app_handle.listen("stream-text-event", move |event| {
+        if let Ok(payload) =
+            serde_json::from_str::<crate::managers::transcription::StreamTextEvent>(event.payload())
+        {
+            let partial = format_stream_partial(&payload.committed, &payload.tentative);
+            if !partial.is_empty() {
+                crate::touchbar::set_partial_text(&partial);
+            }
+        }
+    });
+}
+
 /// Creates the recording overlay panel and keeps it hidden by default (macOS)
 #[cfg(target_os = "macos")]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
+    attach_touchbar_stream_listener(app_handle);
     if let Some((x, y)) = calculate_overlay_position(app_handle, OVERLAY_WIDTH, OVERLAY_HEIGHT) {
         // PanelBuilder creates a Tauri window then converts it to NSPanel.
         // The window remains registered, so get_webview_window() still works.
@@ -873,6 +906,14 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_stream_partial_text_cleanly() {
+        assert_eq!(format_stream_partial("", ""), "");
+        assert_eq!(format_stream_partial("  hello ", ""), "hello");
+        assert_eq!(format_stream_partial("", " world "), "world");
+        assert_eq!(format_stream_partial("hello ", " world"), "hello world");
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {

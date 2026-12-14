@@ -109,6 +109,56 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// Tracks the currently recording binding (`"transcribe"` or
+/// `"transcribe_with_post_process"`) so BarOS Touch Bar Stop can gracefully
+/// stop the active dictation through `TranscriptionCoordinator`.
+#[cfg(target_os = "macos")]
+static ACTIVE_RECORDING_BINDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_active_recording_binding(binding_id: Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        match ACTIVE_RECORDING_BINDING.lock() {
+            Ok(mut guard) => *guard = binding_id,
+            Err(poisoned) => *poisoned.into_inner() = binding_id,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = binding_id;
+    }
+}
+
+/// Gracefully stops the active recording via `TranscriptionCoordinator` when
+/// triggered from BarOS's Touch Bar Stop control.
+#[cfg(target_os = "macos")]
+pub fn stop_active_recording(app: &AppHandle) {
+    let is_recording = app
+        .try_state::<Arc<AudioRecordingManager>>()
+        .is_some_and(|rm| rm.is_recording());
+    if !is_recording {
+        set_active_recording_binding(None);
+        debug!("Ignoring BarOS stop action: no recording is currently active");
+        return;
+    }
+
+    let binding_id = match ACTIVE_RECORDING_BINDING.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let Some(binding_id) = binding_id else {
+        debug!("Ignoring BarOS stop action: stop already requested for active recording");
+        return;
+    };
+
+    if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+        debug!("Stopping active recording '{binding_id}' via BarOS Touch Bar");
+        coordinator.send_external_input(&binding_id, "BarOS");
+    } else {
+        warn!("Cannot stop active recording via BarOS: TranscriptionCoordinator not initialized");
+    }
+}
+
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
 struct FinishGuard(AppHandle, Arc<TranscriptionManager>);
@@ -682,9 +732,11 @@ impl ShortcutAction for TranscribeAction {
         }
 
         if recording_error.is_none() {
+            set_active_recording_binding(Some(binding_id));
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
         } else {
+            set_active_recording_binding(None);
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
@@ -705,6 +757,8 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        set_active_recording_binding(None);
+
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -731,6 +785,7 @@ impl ShortcutAction for TranscribeAction {
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
         if use_streaming_overlay {
+            crate::touchbar::set_state(crate::touchbar::TouchBarState::Transcribing);
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
             show_transcribing_overlay(app);
@@ -875,6 +930,9 @@ impl ShortcutAction for TranscribeAction {
 
                             if post_process {
                                 if use_streaming_overlay {
+                                    crate::touchbar::set_state(
+                                        crate::touchbar::TouchBarState::Processing,
+                                    );
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {
                                     show_processing_overlay(&ah);
@@ -955,6 +1013,7 @@ impl ShortcutAction for TranscribeAction {
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
+                                        let preview_text = final_text.clone();
                                         let (outcome, notice) =
                                             match utils::paste(final_text, ah_clone.clone()) {
                                                 Ok(utils::PasteOutcome::Pasted) => {
@@ -995,6 +1054,9 @@ impl ShortcutAction for TranscribeAction {
                                                     )
                                                 }
                                             };
+                                        if owns_ui() && outcome == TranscriptionOutcome::Typed {
+                                            crate::touchbar::set_completed_preview(&preview_text);
+                                        }
                                         match (owns_ui(), notice) {
                                             (true, Some(notice)) => {
                                                 notices::raise(&ah_clone, notice)
@@ -1202,6 +1264,7 @@ impl ShortcutAction for PostProcessSelectionAction {
             let processed = process_transcription_output(&ah, &captured.text, true).await;
 
             if let Some(result_text) = processed.post_processed_text {
+                let preview_text = result_text.clone();
                 let ah_for_paste = ah.clone();
                 let saved = captured.saved_clipboard;
                 let paste_res = tokio::task::spawn_blocking(move || {
@@ -1217,6 +1280,7 @@ impl ShortcutAction for PostProcessSelectionAction {
                     Ok(Ok(utils::PasteOutcome::Pasted)) => {
                         if owns_ui() {
                             notices::clear(&ah, NoticeSource::Dictation);
+                            crate::touchbar::set_completed_preview(&preview_text);
                             utils::hide_recording_overlay(&ah);
                             set_tray_state(&ah, TrayIconState::Idle);
                         }

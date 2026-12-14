@@ -1,7 +1,8 @@
 name: "Main Branch Build"
 
-# Builds the unsigned macOS Intel (x86_64) and Windows x64 (Vulkan GPU) installers
-# for this fork on every push to main or manual trigger.
+# Builds the unsigned macOS Apple Silicon (aarch64), macOS Intel (x86_64),
+# and Windows x64 (Vulkan GPU) installers for this fork on every push to main
+# or manual trigger.
 
 on:
   push:
@@ -20,6 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - platform: "macos-latest"
+            args: "--target aarch64-apple-darwin"
+            target: "aarch64-apple-darwin"
           - platform: "macos-latest"
             args: "--target x86_64-apple-darwin"
             target: "x86_64-apple-darwin"
